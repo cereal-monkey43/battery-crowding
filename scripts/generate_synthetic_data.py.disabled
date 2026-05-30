@@ -1,0 +1,310 @@
+"""
+Generate realistic synthetic CAISO data for local dashboard testing.
+Produces ~6 months of 5-minute RT LMP, hourly DA LMP, fuel mix, load,
+battery, and curtailment data that mimics real CAISO seasonal patterns.
+"""
+from __future__ import annotations
+
+import sys
+sys.path.insert(0, "/Users/aryan/flextrap")
+
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import polars as pl
+
+SEED = 42
+rng = np.random.default_rng(SEED)
+
+START = "2024-01-01"
+END   = "2024-06-30"
+FREQ_RT = "5min"
+FREQ_DA = "1h"
+
+NODES = [
+    "TH_NP15_GEN-APND",
+    "TH_SP15_GEN-APND",
+    "TH_ZP26_GEN-APND",
+    "DLAP_PGAE-APND",
+    "DLAP_SCE-APND",
+    "DLAP_SDGE-APND",
+]
+
+OUT = Path("/Users/aryan/flextrap/data/parquet")
+(OUT / "lmp/rtm").mkdir(parents=True, exist_ok=True)
+(OUT / "lmp/dam").mkdir(parents=True, exist_ok=True)
+(OUT / "fuelmix").mkdir(parents=True, exist_ok=True)
+(OUT / "load").mkdir(parents=True, exist_ok=True)
+(OUT / "batteries").mkdir(parents=True, exist_ok=True)
+(OUT / "curtailment").mkdir(parents=True, exist_ok=True)
+
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+
+def _ts_rt():
+    return pd.date_range(START, END, freq=FREQ_RT, tz="UTC")
+
+def _ts_da():
+    return pd.date_range(START, END, freq=FREQ_DA, tz="UTC")
+
+def _hour_curve(ts: pd.DatetimeIndex, peak_hour: int = 17, amplitude: float = 1.0) -> np.ndarray:
+    """Smooth daily sine-like curve peaking at peak_hour."""
+    h = ts.hour + ts.minute / 60
+    return amplitude * np.sin(np.pi * (h - 6) / 15) ** 2 * (h >= 6) * (h <= 21)
+
+def _seasonal(ts: pd.DatetimeIndex, amplitude: float = 1.0) -> np.ndarray:
+    """Annual sine: peaks in summer."""
+    doy = ts.day_of_year
+    return amplitude * np.sin(2 * np.pi * (doy - 80) / 365)
+
+def _duck_curve_ramp(ts: pd.DatetimeIndex) -> np.ndarray:
+    """Evening ramp stress: spikes between 16:00–20:00."""
+    h = ts.hour + ts.minute / 60
+    return np.where((h >= 16) & (h <= 20), 2.5 * np.exp(-((h - 18) ** 2) / 2), 0.0)
+
+
+# ── solar proxy ──────────────────────────────────────────────────────────────
+
+def make_solar(ts: pd.DatetimeIndex) -> np.ndarray:
+    h = ts.hour + ts.minute / 60
+    base = np.maximum(0, np.sin(np.pi * (h - 6) / 12)) ** 1.5
+    seasonal = 1.0 + 0.4 * _seasonal(ts)
+    noise = rng.normal(0, 0.05, len(ts))
+    cloud_events = rng.binomial(1, 0.05, len(ts)) * rng.uniform(0.3, 0.8, len(ts))
+    solar = 12_000 * base * seasonal * (1 - cloud_events) + rng.normal(0, 100, len(ts))
+    return np.maximum(solar, 0)
+
+
+# ── wind ─────────────────────────────────────────────────────────────────────
+
+def make_wind(ts: pd.DatetimeIndex) -> np.ndarray:
+    base = 3_500 + rng.normal(0, 800, len(ts))
+    seasonal = 1.0 + 0.3 * _seasonal(ts)
+    # persistent wind events
+    wind_state = np.cumsum(rng.normal(0, 0.02, len(ts)))
+    wind_state = np.clip(wind_state, -2, 2)
+    return np.maximum(0, base * seasonal + 1_000 * wind_state + rng.normal(0, 200, len(ts)))
+
+
+# ── load ─────────────────────────────────────────────────────────────────────
+
+def make_load(ts: pd.DatetimeIndex) -> np.ndarray:
+    base = 28_000
+    daily = _hour_curve(ts, peak_hour=18, amplitude=6_000)
+    seasonal = _seasonal(ts, amplitude=4_000)
+    weekend_dip = np.where(ts.weekday >= 5, -2_000, 0)
+    noise = rng.normal(0, 300, len(ts))
+    return base + daily + seasonal + weekend_dip + noise
+
+
+# ── RT LMP model ─────────────────────────────────────────────────────────────
+
+def make_rt_lmp(ts: pd.DatetimeIndex, solar: np.ndarray, wind: np.ndarray,
+                load: np.ndarray, node_bias: float = 0.0) -> np.ndarray:
+    net_load = load - solar - wind
+    # Base price tracks net load
+    base = 25 + 0.002 * net_load
+    # Evening ramp spikes
+    ramp_spike = 40 * _duck_curve_ramp(ts)
+    # Negative pricing when solar is very high
+    solar_glut = np.where(solar > 10_000, -0.005 * (solar - 10_000), 0)
+    # Random spikes (< 2% of intervals)
+    spikes = np.where(rng.uniform(0, 1, len(ts)) > 0.98, rng.exponential(80, len(ts)), 0)
+    # Node congestion bias + noise
+    noise = rng.normal(node_bias, 3.5, len(ts))
+    lmp = base + ramp_spike + solar_glut + spikes + noise
+    # Occasionally deep negative during solar glut
+    neg_glut_mask = (solar > 9_000) & (rng.uniform(0, 1, len(ts)) > 0.95)
+    lmp = np.where(neg_glut_mask, rng.uniform(-30, -5, len(ts)), lmp)
+    return lmp
+
+
+# ── DA LMP (hourly, slightly smoother than RT) ────────────────────────────────
+
+def make_da_lmp(ts_da: pd.DatetimeIndex, solar_h: np.ndarray, wind_h: np.ndarray,
+                load_h: np.ndarray, node_bias: float = 0.0) -> np.ndarray:
+    net_load_h = load_h - solar_h - wind_h
+    base = 28 + 0.002 * net_load_h
+    ramp = 35 * _duck_curve_ramp(ts_da)
+    noise = rng.normal(node_bias * 0.8, 2.0, len(ts_da))
+    da = base + ramp + noise
+    return np.maximum(da, -20)
+
+
+# ── battery (net MW from fuel mix: positive = discharge, negative = charge) ──
+
+def make_battery(ts: pd.DatetimeIndex, solar: np.ndarray, rt_lmp: np.ndarray) -> np.ndarray:
+    h = ts.hour + ts.minute / 60
+    # Charge during solar peak (10-15h) or negative prices
+    charge_signal = np.where((h >= 10) & (h <= 15), 1.0, 0.0)
+    charge_signal += np.where(rt_lmp < 0, 1.5, 0.0)
+    charge_signal += np.where(solar > 9_000, 0.8, 0.0)
+    # Discharge during evening ramp (17-21h)
+    discharge_signal = np.where((h >= 17) & (h <= 21), 1.0, 0.0)
+    discharge_signal += np.where(rt_lmp > 80, 0.5, 0.0)
+    # Installed capacity: ~3,500 MW system-wide, we model net
+    max_cap = 3_500
+    net = max_cap * (discharge_signal - charge_signal) * 0.4
+    net += rng.normal(0, 100, len(ts))
+    return np.clip(net, -max_cap, max_cap)
+
+
+# ── curtailment ──────────────────────────────────────────────────────────────
+
+def make_curtailment(solar: np.ndarray, rt_lmp: np.ndarray) -> np.ndarray:
+    # Curtailment rises when solar is very high AND prices are negative/near zero
+    solar_excess = np.maximum(0, solar - 10_500)
+    price_pressure = np.where(rt_lmp < 5, 1.0 + (5 - rt_lmp) / 20, 0.0)
+    curtailment = solar_excess * price_pressure * 0.15
+    curtailment += rng.exponential(30, len(solar)) * (solar_excess > 0)
+    return np.maximum(curtailment, 0)
+
+
+# ── generate & save ──────────────────────────────────────────────────────────
+
+print("Generating timestamps...")
+ts_rt = _ts_rt()
+ts_da = _ts_da()
+n_rt = len(ts_rt)
+n_da = len(ts_da)
+
+print(f"  RT intervals: {n_rt:,}  |  DA hours: {n_da:,}")
+
+print("Generating system-level signals...")
+solar_rt = make_solar(ts_rt)
+wind_rt = make_wind(ts_rt)
+load_rt = make_load(ts_rt)
+battery_net = make_battery(ts_rt, solar_rt, np.zeros(n_rt))  # first pass
+rt_lmp_ref = make_rt_lmp(ts_rt, solar_rt, wind_rt, load_rt, node_bias=0)
+battery_net = make_battery(ts_rt, solar_rt, rt_lmp_ref)
+curtailment_solar = make_curtailment(solar_rt, rt_lmp_ref)
+
+# Hourly aggregates for DA
+solar_h  = pd.Series(solar_rt,  index=ts_rt).resample("1h").mean().values[:n_da]
+wind_h   = pd.Series(wind_rt,   index=ts_rt).resample("1h").mean().values[:n_da]
+load_h   = pd.Series(load_rt,   index=ts_rt).resample("1h").mean().values[:n_da]
+
+# ── fuel mix Parquet ─────────────────────────────────────────────────────────
+print("Saving fuel mix...")
+fm_df = pl.DataFrame({
+    "timestamp_utc": ts_rt.to_pydatetime().tolist(),
+    "solar_mw":            solar_rt.tolist(),
+    "wind_mw":             wind_rt.tolist(),
+    "battery_mw":          battery_net.tolist(),
+    "natural_gas_mw":      np.maximum(0, load_rt * 0.35 + rng.normal(0, 500, n_rt)).tolist(),
+    "hydro_mw":            np.maximum(0, rng.normal(4_500, 400, n_rt)).tolist(),
+    "imports_mw":          np.maximum(0, rng.normal(3_200, 600, n_rt)).tolist(),
+    "renewable_total_mw":  (solar_rt + wind_rt).tolist(),
+    "battery_charge_mw":   np.maximum(-battery_net, 0).tolist(),
+    "battery_discharge_mw":np.maximum(battery_net,  0).tolist(),
+    "net_battery_mw":      battery_net.tolist(),
+})
+fm_df.write_parquet(OUT / "fuelmix/2024-01-01_2024-06-30.parquet")
+
+# ── load Parquet ─────────────────────────────────────────────────────────────
+print("Saving load...")
+load_forecast = load_rt * (1 + rng.normal(0, 0.015, n_rt))
+load_pl = pl.DataFrame({
+    "timestamp_utc":   ts_rt.to_pydatetime().tolist(),
+    "actual_load_mw":  load_rt.tolist(),
+    "forecast_load_mw":load_forecast.tolist(),
+    "load_error_mw":   (load_rt - load_forecast).tolist(),
+})
+load_pl.write_parquet(OUT / "load/2024-01-01_2024-06-30.parquet")
+
+# ── curtailment Parquet ───────────────────────────────────────────────────────
+print("Saving curtailment...")
+curt_pl = pl.DataFrame({
+    "timestamp_utc":          ts_rt.to_pydatetime().tolist(),
+    "solar_curtailment_mw":   curtailment_solar.tolist(),
+    "wind_curtailment_mw":    (curtailment_solar * 0.1).tolist(),
+    "total_curtailment_mw":   (curtailment_solar * 1.1).tolist(),
+})
+curt_pl.write_parquet(OUT / "curtailment/2024-01-01_2024-06-30.parquet")
+
+# ── battery Parquet ───────────────────────────────────────────────────────────
+print("Saving batteries...")
+bat_pl = pl.DataFrame({
+    "timestamp_utc":        ts_rt.to_pydatetime().tolist(),
+    "net_battery_mw":       battery_net.tolist(),
+    "battery_charge_mw":    np.maximum(-battery_net, 0).tolist(),
+    "battery_discharge_mw": np.maximum(battery_net,  0).tolist(),
+})
+bat_pl.write_parquet(OUT / "batteries/2024-01-01_2024-06-30.parquet")
+
+# ── RT & DA LMP per node ─────────────────────────────────────────────────────
+NODE_BIASES = {
+    "TH_NP15_GEN-APND":  0.0,
+    "TH_SP15_GEN-APND":  2.5,
+    "TH_ZP26_GEN-APND": -1.5,
+    "DLAP_PGAE-APND":    3.0,
+    "DLAP_SCE-APND":     5.5,
+    "DLAP_SDGE-APND":    8.0,
+}
+
+# Additional congestion: some nodes get periodic congestion spikes
+CONGESTION_SCALE = {
+    "TH_NP15_GEN-APND":  1.0,
+    "TH_SP15_GEN-APND":  1.5,
+    "TH_ZP26_GEN-APND":  0.8,
+    "DLAP_PGAE-APND":    2.0,
+    "DLAP_SCE-APND":     2.5,
+    "DLAP_SDGE-APND":    3.0,
+}
+
+all_rt, all_da = [], []
+
+for node in NODES:
+    print(f"  Generating LMP for {node}...")
+    bias = NODE_BIASES[node]
+    cong_scale = CONGESTION_SCALE[node]
+
+    # Congestion component: correlated with ramp + noise, node-specific
+    net_load = np.array(load_rt) - np.array(solar_rt) - np.array(wind_rt)
+    congestion_base = 0.0004 * (net_load - net_load.mean()) * cong_scale
+    congestion_spike = rng.exponential(3, n_rt) * (rng.uniform(0,1,n_rt) > 0.97) * cong_scale
+    congestion = congestion_base + congestion_spike * np.sign(rng.normal(0,1,n_rt))
+    losses = 0.008 * np.abs(congestion) + rng.normal(0.5, 0.2, n_rt)
+
+    rt_lmp = make_rt_lmp(ts_rt, solar_rt, wind_rt, load_rt, node_bias=bias)
+    # LMP = energy + congestion + losses
+    energy = rt_lmp - congestion - losses
+
+    rt_rows = pl.DataFrame({
+        "timestamp_utc": ts_rt.to_pydatetime().tolist(),
+        "node_id":   [node] * n_rt,
+        "market":    ["RTM"] * n_rt,
+        "lmp":       rt_lmp.tolist(),
+        "energy":    energy.tolist(),
+        "congestion":congestion.tolist(),
+        "losses":    losses.tolist(),
+        "data_source":["synthetic"] * n_rt,
+    })
+    all_rt.append(rt_rows)
+
+    # DA LMP (hourly)
+    da_lmp = make_da_lmp(ts_da, solar_h[:n_da], wind_h[:n_da], load_h[:n_da], node_bias=bias)
+    da_cong = rng.normal(0, 1.5 * cong_scale, n_da)
+    da_rows = pl.DataFrame({
+        "timestamp_utc": ts_da.to_pydatetime().tolist(),
+        "node_id":   [node] * n_da,
+        "market":    ["DAM"] * n_da,
+        "lmp":       da_lmp.tolist(),
+        "energy":    (da_lmp - da_cong - 0.5).tolist(),
+        "congestion":da_cong.tolist(),
+        "losses":    ([0.5] * n_da),
+        "data_source":["synthetic"] * n_da,
+    })
+    all_da.append(da_rows)
+
+print("Saving RT LMP...")
+pl.concat(all_rt).write_parquet(OUT / "lmp/rtm/2024-01-01_2024-06-30.parquet")
+print("Saving DA LMP...")
+pl.concat(all_da).write_parquet(OUT / "lmp/dam/2024-01-01_2024-06-30.parquet")
+
+print("\nDone. Data summary:")
+print(f"  RT LMP rows : {sum(len(d) for d in all_rt):,}")
+print(f"  DA LMP rows : {sum(len(d) for d in all_da):,}")
+print(f"  Fuel mix    : {len(fm_df):,}")
+print(f"  Load        : {len(load_pl):,}")
+print(f"  Curtailment : {len(curt_pl):,}")

@@ -1,0 +1,45 @@
+# Secrets — never commit
+.env
+
+# Python bytecode
+__pycache__/
+*.pyc
+*.pyo
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Build artifacts
+dist/
+build/
+*.egg-info/
+.eggs/
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Data — all regeneratable via make ingest / make features / make backtest / make research
+data/
+*.parquet
+*.json.bak
+
+# Model artifacts — regeneratable from training
+models/artifacts/
+*.pkl
+*.joblib
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Notebooks
+notebooks/.ipynb_checkpoints/
+
+# Docker volumes
+flextrap_pgdata/
